@@ -25,6 +25,9 @@ struct MidiPort
     // persist it. A feature that remembers a device must use its name, and
     // look it up again after each portsChanged().
     QString id;
+    // What to show the user, unique enough to tell the ports apart: ALSA's
+    // port name, after its client's name unless it already starts with it
+    // ('PipeWire-System: input', but 'LPD8 MIDI 1').
     QString name;
     Directions connection;
 

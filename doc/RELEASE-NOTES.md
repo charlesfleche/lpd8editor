@@ -59,6 +59,11 @@ invisible; this is what you can notice.
   with the same effect.
 - A message from another manufacturer's device that happens to look like a
   program dump is no longer taken for an LPD8 program.
+- The connection menu only lists ports lpd8editor can connect to, and
+  names each one after its program when the port's own name doesn't say
+  it: 'PipeWire-System: input' rather than 'input'. Before, with
+  PipeWire, two ports both named 'input' were listed, and choosing one
+  failed. Devices keep their names ('LPD8 MIDI 1').
 
 ### Editing, import and export
 

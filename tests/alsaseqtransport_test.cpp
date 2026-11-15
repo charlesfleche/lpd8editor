@@ -41,6 +41,21 @@ bool lists(const MidiTransport &transport, const QString &id)
     return std::ranges::find(ports, id, &MidiPort::id) != ports.end();
 }
 
+// The name the transport shows for the port 'id', or a null string.
+QString nameOf(const MidiTransport &transport, const QString &id)
+{
+    const QList<MidiPort> ports = transport.ports();
+    const auto it = std::ranges::find(ports, id, &MidiPort::id);
+    return it != ports.end() ? it->name : QString();
+}
+
+// What a port needs to be listed: others may connect to it, both ways.
+constexpr unsigned int connectable = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_WRITE
+        | SND_SEQ_PORT_CAP_SUBS_READ | SND_SEQ_PORT_CAP_SUBS_WRITE;
+// Events may be sent to it and read from it directly, but no one may
+// connect to it: PipeWire's ALSA ports are made so.
+constexpr unsigned int unconnectable = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_WRITE;
+
 // The ALSA address of a port id ("client:port").
 snd_seq_addr_t addrOf(const QString &id)
 {
@@ -52,37 +67,56 @@ snd_seq_addr_t addrOf(const QString &id)
 
 // Another ALSA client, standing for any local process that can open the
 // sequencer: it sends events of its choice straight to a port, without a
-// subscription, as the kernel allows.
+// subscription, as the kernel allows. Its first port, 'raw', accepts
+// connections, like most clients' ports. Without a name, ALSA names the
+// client 'Client-<number>'.
 class RawClient
 {
 public:
-    RawClient()
+    explicit RawClient(const char *name = nullptr)
     {
         snd_seq_t *seq = nullptr;
         if (snd_seq_open(&seq, "default", SND_SEQ_OPEN_DUPLEX, 0) < 0) {
             return;
         }
         m_seq.reset(seq);
-        m_port = snd_seq_create_simple_port(seq,
-                                            "raw",
-                                            SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_WRITE,
-                                            SND_SEQ_PORT_TYPE_APPLICATION);
+        if (name != nullptr && snd_seq_set_client_name(seq, name) < 0) {
+            return;
+        }
+        m_port = snd_seq_create_simple_port(seq, "raw", connectable, SND_SEQ_PORT_TYPE_APPLICATION);
     }
 
     bool isOpen() const { return m_seq && m_port >= 0; }
-    QString id() const
+    QString id() const { return id(m_port); }
+    // The id of another port of this client.
+    QString id(int port) const
     {
         return QStringLiteral("%1:%2").arg(QString::number(snd_seq_client_id(m_seq.get())),
-                                           QString::number(m_port));
+                                           QString::number(port));
     }
 
     // Another port of this client, or -1. Any client can create ports, up
     // to 254 (SNDRV_SEQ_MAX_PORTS), without privileges.
-    int addPort() const
+    int addPort(unsigned int caps = SND_SEQ_PORT_CAP_READ) const
     {
-        return snd_seq_create_simple_port(
-                m_seq.get(), "raw", SND_SEQ_PORT_CAP_READ, SND_SEQ_PORT_TYPE_APPLICATION);
+        return snd_seq_create_simple_port(m_seq.get(), "raw", caps, SND_SEQ_PORT_TYPE_APPLICATION);
     }
+
+    // Lets others connect to one of the client's ports, or no longer: the
+    // kernel announces it ('port changed').
+    bool allowConnections(int port, bool allow) const
+    {
+        snd_seq_port_info_t *info = nullptr;
+        snd_seq_port_info_alloca(&info);
+        if (snd_seq_get_port_info(m_seq.get(), port, info) < 0) {
+            return false;
+        }
+        snd_seq_port_info_set_capability(info, allow ? connectable : unconnectable);
+        return snd_seq_set_port_info(m_seq.get(), port, info) >= 0;
+    }
+
+    // Renames the client: the kernel announces it ('client changed').
+    bool setName(const char *name) const { return snd_seq_set_client_name(m_seq.get(), name) >= 0; }
 
     // Sends 'ev' to 'dest', at once, from 'sourcePort': by default the
     // client's first port. The kernel only accepts a port of the sending
@@ -139,6 +173,8 @@ private slots:
     void cleanup();
 
     void test_otherClientsAreListed();
+    void test_onlyPortsThatAcceptConnectionsAreListed();
+    void test_portNamesSayWhichClient();
     void test_loopback();
     void test_largestMessageArrivesWhole();
     void test_hotplugAfterConnecting();
@@ -191,6 +227,59 @@ void TestAlsaSeqTransport::test_otherClientsAreListed()
     QVERIFY(lists(*b, a->ownPortId()));
     QVERIFY(!lists(*a, a->ownPortId()));
     QVERIFY(!a->isConnected());
+}
+
+void TestAlsaSeqTransport::test_onlyPortsThatAcceptConnectionsAreListed()
+{
+    // connectTo() subscribes both ways: a port that refuses subscriptions
+    // can't be connected to, so it is not offered. Before, PipeWire's two
+    // 'input' ports were listed, and picking one failed.
+    const RawClient other;
+    QVERIFY(other.isOpen());
+    const int closedBefore = other.addPort(unconnectable);
+    QVERIFY(closedBefore >= 0);
+
+    // Ports already there when the transport opens: listPorts().
+    const AlsaSeqTransport c;
+    QVERIFY(lists(c, other.id()));
+    QVERIFY(!lists(c, other.id(closedBefore)));
+
+    // Ports that come later: the announcements. Events from the system
+    // client arrive in order: once the second port is listed, the first
+    // one's announcement was handled.
+    const int closedAfter = other.addPort(unconnectable);
+    const int openAfter = other.addPort(connectable);
+    QVERIFY(closedAfter >= 0 && openAfter >= 0);
+    QVERIFY(QTest::qWaitFor([&] { return lists(c, other.id(openAfter)); }, timeout_ms));
+    QVERIFY(!lists(c, other.id(closedAfter)));
+
+    // A port whose capabilities change comes and goes with them.
+    QVERIFY(other.allowConnections(closedAfter, true));
+    QVERIFY(QTest::qWaitFor([&] { return lists(c, other.id(closedAfter)); }, timeout_ms));
+    QVERIFY(other.allowConnections(closedAfter, false));
+    QVERIFY(QTest::qWaitFor([&] { return !lists(c, other.id(closedAfter)); }, timeout_ms));
+}
+
+void TestAlsaSeqTransport::test_portNamesSayWhichClient()
+{
+    // A port's name alone can be ambiguous (PipeWire's two ports are both
+    // 'input'): the client's name comes first...
+    const RawClient other("lpd8editor test");
+    QVERIFY(other.isOpen());
+    QVERIFY(QTest::qWaitFor([&] { return lists(*a, other.id()); }, timeout_ms));
+    QCOMPARE(nameOf(*a, other.id()), QStringLiteral("lpd8editor test: raw"));
+
+    // ... unless the port's name already starts with it, as with most
+    // devices ('LPD8' and 'LPD8 MIDI 1'), and with B: both are named after
+    // the application.
+    QVERIFY(QTest::qWaitFor([&] { return lists(*a, b->ownPortId()); }, timeout_ms));
+    QCOMPARE(nameOf(*a, b->ownPortId()), QCoreApplication::applicationName());
+
+    // Renaming the client is announced, and the list follows.
+    const QSignalSpy portsChanged(a.get(), &MidiTransport::portsChanged);
+    QVERIFY(other.setName("renamed"));
+    QVERIFY(QTest::qWaitFor([&] { return portsChanged.count() > 0; }, timeout_ms));
+    QCOMPARE(nameOf(*a, other.id()), QStringLiteral("renamed: raw"));
 }
 
 void TestAlsaSeqTransport::test_loopback()

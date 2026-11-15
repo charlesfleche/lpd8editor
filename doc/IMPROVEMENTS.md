@@ -660,6 +660,11 @@ commit, after the new code is in place and tested on its own.
         the number was the program's id in the database, which was never
         used again. The programs file stores no ids: it is the list of the
         programs, in order.
+      - The connection menu lists only the ports that accept connections
+        (the SUBS capabilities), and names a port after its client unless
+        its name starts with the client's: 'PipeWire-System: input' rather
+        than 'input'. Before, PipeWire's two ports, both 'input', were
+        listed, and connecting to one failed.
       - Known quirk, not a change to announce: the pads and knobs tables are
         empty until a program is selected, so the first selection can make
         a window at its minimum width about 28 pixels wider, once (the

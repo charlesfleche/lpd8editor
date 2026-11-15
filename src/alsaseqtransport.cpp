@@ -94,7 +94,12 @@ struct AlsaSeqTransport::Private
     // subscription announcement. Emits the transport's signals (Qt signals
     // are public), through 'q'.
     void handle(const snd_seq_event_t &ev);
+    // The announcements that a listed port, or a client of one, changed.
+    void portChanged(const snd_seq_addr_t &addr);
+    void clientChanged(int client);
     bool acceptAddress(const snd_seq_addr_t &addr) const;
+    // What the user sees: the port's name, after its client's if needed.
+    QString displayName(const snd_seq_addr_t &addr) const;
     MidiPort::Directions connection(const snd_seq_addr_t &addr) const;
     void listPorts();
     void disconnectAll() const;
@@ -232,9 +237,43 @@ bool AlsaSeqTransport::Private::acceptAddress(const snd_seq_addr_t &addr) const
     if (snd_seq_get_any_port_info(handle(), addr.client, addr.port, pinfo) < 0) {
         return false;
     }
+    // connectTo() subscribes to the port both ways, which the kernel only
+    // allows with the SUBS capabilities: READ and WRITE alone mean that a
+    // client may send to the port directly, not that it may connect.
+    // PipeWire's two ports, both named 'input', are such ports: listed
+    // without them, they could be picked, and the connection failed.
+    constexpr unsigned int wanted = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_WRITE
+            | SND_SEQ_PORT_CAP_SUBS_READ | SND_SEQ_PORT_CAP_SUBS_WRITE;
     const unsigned int caps = snd_seq_port_info_get_capability(pinfo);
-    return (caps & SND_SEQ_PORT_CAP_NO_EXPORT) == 0 && (caps & SND_SEQ_PORT_CAP_READ) != 0
-            && (caps & SND_SEQ_PORT_CAP_WRITE) != 0;
+    return (caps & SND_SEQ_PORT_CAP_NO_EXPORT) == 0 && (caps & wanted) == wanted;
+}
+
+QString AlsaSeqTransport::Private::displayName(const snd_seq_addr_t &addr) const
+{
+    snd_seq_port_info_t *pinfo = nullptr;
+    snd_seq_port_info_alloca(&pinfo);
+    if (snd_seq_get_any_port_info(handle(), addr.client, addr.port, pinfo) < 0) {
+        return {};
+    }
+    // Not const: returned, it is moved.
+    QString portName = QString::fromUtf8(snd_seq_port_info_get_name(pinfo));
+
+    snd_seq_client_info_t *cinfo = nullptr;
+    snd_seq_client_info_alloca(&cinfo);
+    if (snd_seq_get_any_client_info(handle(), addr.client, cinfo) < 0) {
+        return portName;
+    }
+    const QString clientName = QString::fromUtf8(snd_seq_client_info_get_name(cinfo));
+
+    // A port name alone can be ambiguous: two clients may have ports of the
+    // same name ('input'), or names that say nothing of the program that
+    // owns them. The client name says it. Most devices already start their
+    // port names with it ('LPD8' and 'LPD8 MIDI 1'): those are shown as
+    // they are, rather than as 'LPD8: LPD8 MIDI 1'.
+    if (clientName.isEmpty() || portName.startsWith(clientName)) {
+        return portName;
+    }
+    return clientName + QStringLiteral(": ") + portName;
 }
 
 void AlsaSeqTransport::Private::listPorts()
@@ -286,14 +325,9 @@ MidiPort::Directions AlsaSeqTransport::Private::connection(const snd_seq_addr_t 
 QList<MidiPort> AlsaSeqTransport::ports() const
 {
     QList<MidiPort> result;
-    snd_seq_port_info_t *info = nullptr;
-    snd_seq_port_info_alloca(&info);
     for (const snd_seq_addr_t &addr : d->addrs) {
-        QString name;
-        if (snd_seq_get_any_port_info(d->handle(), addr.client, addr.port, info) >= 0) {
-            name = QString::fromUtf8(snd_seq_port_info_get_name(info));
-        }
-        result.append(MidiPort{.id = idOf(addr), .name = name, .connection = d->connection(addr)});
+        result.append(MidiPort{
+                .id = idOf(addr), .name = d->displayName(addr), .connection = d->connection(addr)});
     }
     return result;
 }
@@ -393,6 +427,32 @@ void AlsaSeqTransport::readEvents()
     }
 }
 
+void AlsaSeqTransport::Private::portChanged(const snd_seq_addr_t &addr)
+{
+    // Renamed, maybe, or its capabilities changed: it may now be listed, or
+    // no longer.
+    const bool listed = addrs.contains(addr);
+    const bool accepted = acceptAddress(addr);
+    if (accepted && !listed) {
+        addrs.append(addr);
+    } else if (!accepted && listed) {
+        addrs.removeAll(addr);
+        assemblers.remove(idOf(addr));
+    }
+    if (listed || accepted) {
+        emit q->portsChanged();
+    }
+}
+
+void AlsaSeqTransport::Private::clientChanged(int client)
+{
+    // Renamed, maybe: the names of its ports include the client's.
+    if (std::ranges::any_of(
+                addrs, [client](const snd_seq_addr_t &addr) { return addr.client == client; })) {
+        emit q->portsChanged();
+    }
+}
+
 void AlsaSeqTransport::Private::handle(const snd_seq_event_t &ev)
 {
     // Port and subscription announcements come from the system client.
@@ -441,9 +501,10 @@ void AlsaSeqTransport::Private::handle(const snd_seq_event_t &ev)
         }
         break;
     case SND_SEQ_EVENT_PORT_CHANGE:
-        if (addrs.contains(ev.data.addr)) {
-            emit q->portsChanged(); // renamed, maybe
-        }
+        portChanged(ev.data.addr);
+        break;
+    case SND_SEQ_EVENT_CLIENT_CHANGE:
+        clientChanged(ev.data.addr.client);
         break;
     case SND_SEQ_EVENT_PORT_SUBSCRIBED:
     case SND_SEQ_EVENT_PORT_UNSUBSCRIBED: {
